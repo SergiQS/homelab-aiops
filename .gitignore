@@ -1,0 +1,15 @@
+# Credenciales de Kubernetes: dan acceso de administrador al clúster
+kubeconfig
+*.kubeconfig
+k3s.yaml
+
+# Claves y secretos
+*.key
+*.pem
+id_*
+.env
+*.env
+
+# Python
+__pycache__/
+.venv/
