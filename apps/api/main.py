@@ -1,13 +1,14 @@
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 
 import psycopg
 import redis
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel
-
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("api")
 
@@ -15,6 +16,9 @@ DB_HOST = os.environ.get("DB_HOST", "postgres")
 REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
 CACHE_KEY = "item:all"
 CACHE_TTL = 30  # secs
+REQUESTS = Counter ("http_requests_total", "total HTTP requests", ["method", "path", "status"])
+LATENCY = Histogram("http_request_duration_seconds","HTTP requests latency in seconds", ["method", "path"],)
+CACHE = Counter("items_cache_total", "Cache lookups for /items", ["result"])
 
 cache = redis.Redis(host=REDIS_HOST, port=6379, socket_timeout=2, decode_responses=True)
 
@@ -42,11 +46,30 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="homelab-api", lifespan=lifespan)
 
-
+@app.middleware("http")
+async def metric_middleware(request: Request, call_next):
+    """Records count and latency of every request, labelled by route template."""
+    if request.url.path == "/metrics":
+        return await call_next(request)
+    start = time.perf_counter()
+    status = 500 # if the handler raises, the request counts as a server error
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        route = request.scope.get("route")
+        path = route.path if route else "unmatched"
+        REQUESTS.labels(request.method, path, str(status)).inc()
+        LATENCY.labels(request.method, path).observe(time.perf_counter() - start)
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+    
+    
 class ItemIn(BaseModel):
-    name: str
-
-
+   name:str
+   
 @app.get("/livez")
 def livez():
     """The process is alive. Does not check dependencies."""
@@ -80,8 +103,11 @@ def list_items():
     try:
         cached = cache.get(CACHE_KEY)
         if isinstance (cached, str):
+            CACHE.labels("hit").inc()
             return {"source": "cache", "items": json.loads(cached)}
+        CACHE.labels("miss").inc()
     except redis.RedisError as e:
+        CACHE.labels("error").inc
         log.warning("redis unavailable, falling back to postgres: %s", e)
 
     with db_conn() as conn:

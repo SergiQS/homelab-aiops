@@ -190,8 +190,8 @@ sudo systemctl reload ssh
 
 ---
 
-## INC-015 · API caída (503) por AppArmor bloqueando señales dentro de los contenedores
-**Fecha:** 2026-12-21
+## INC-015 · API caída (503) por AppArmor bloqueando señales dentro de los contenedores ✅ resuelto
+**Fecha:** 2026-12-21 (detectado, mitigado y resuelto el mismo día)
 **Contexto:** la VM se había migrado a otro PC porque el anterior se colgaba (apagados bruscos de la VM).
 **Síntoma:** `curl http://localhost/health` → `503 Service Unavailable` con el texto `no available server`.
 
@@ -207,7 +207,7 @@ sudo systemctl reload ssh
 9. Mitigación parcial: arrancar Postgres como UID 70 (`securityContext.runAsUser`) para evitar `gosu`. Postgres arranca y recupera los datos (`redo done` sin errores), pero aborta con `FATAL: could not signal for checkpoint: Permission denied` y queda en `recovery mode`.
 10. `sudo dmesg | grep 'apparmor="DENIED"'`: `operation="signal" profile="cri-containerd.apparmor.d" signal=urg peer="cri-containerd.apparmor.d//&unconfined"`.
 
-**Causa:** el perfil AppArmor que k3s aplica a los contenedores bloquea el envío de la señal **SIGURG** entre procesos del propio contenedor, porque la etiqueta del proceso destino (`//&unconfined`) no coincide exactamente con la del perfil. Postgres usa SIGURG para comunicarse entre sus procesos, y los programas en Go (como `gosu`) la usan para repartir trabajo entre hilos: **un mismo fallo, dos síntomas**. Probablemente lo desencadenó una actualización del sistema aplicada al reiniciar la VM, no la migración en sí (causa raíz exacta pendiente de confirmar).
+**Causa:** el kernel de Ubuntu 26.04 `7.0.0-44-generic` (la regresión afecta a 7.0.0-42 a 7.0.0-44) etiqueta los procesos de los contenedores como `cri-containerd.apparmor.d//&unconfined` (perfil "apilado"). El perfil AppArmor que genera containerd solo permitía señales hacia el nombre exacto `cri-containerd.apparmor.d`, así que bloqueaba las señales entre procesos del **mismo contenedor**. Postgres usa **SIGURG** para comunicarse entre sus procesos, y los programas en Go (como `gosu`) la usan para repartir trabajo entre hilos: **un mismo fallo, dos síntomas**. El kernel nuevo se cargó al reiniciar la VM durante la migración: **la migración coincidió en el tiempo, pero no fue la causa**. Fallo conocido y documentado en containerd (issue #14485, corregido en el PR #14487) y en k3s (issue #15079).
 
 **Cadena de fallos:**
 ```
@@ -216,29 +216,73 @@ AppArmor bloquea SIGURG → Postgres no termina la recuperación → pod no Read
 → Service "api" sin endpoints → Traefik responde 503
 ```
 
-**Solución (mitigación):** en `apps/postgres.yaml`, a nivel de pod:
-```yaml
-securityContext:
-  runAsUser: 70
-  runAsGroup: 70
-  fsGroup: 70
-  runAsNonRoot: true
-  appArmorProfile:
-    type: Unconfined
-```
-Además, `timeoutSeconds: 5` en la sonda de readiness. Como el StatefulSet no sustituye un pod que no está listo, hubo que borrar `postgres-0` a mano tras cada `apply`. Después, `kubectl rollout restart deployment/api`. Resultado: `postgres-0` en `1/1` y `/health` responde `{"postgres":"ok","redis":"ok"}`. Sin pérdida de datos.
+**Mitigación temporal (mismo día):** en `apps/postgres.yaml`, `securityContext.appArmorProfile.type: Unconfined` para Postgres, más `runAsUser: 70` para evitar `gosu`. Como el StatefulSet no sustituye un pod que no está listo, hubo que borrar `postgres-0` a mano tras cada `apply`.
 
-**Pendiente:**
-- Confirmar qué actualización lo provocó (`uname -r`, historial de `apt`).
-- Solución definitiva: actualizar k3s o el componente afectado y **quitar** `appArmorProfile: Unconfined`, que reduce el aislamiento de Postgres.
-- Revisar otras imágenes que usen `gosu` o programas en Go antes de desplegarlas.
+**Solución definitiva:**
+1. Instantánea de la VM antes de tocar nada.
+2. Actualización de k3s de la rama 1.36 (containerd `v2.3.4`) a **`v1.37.4+k3s1`**, que incluye containerd **`v2.3.8`** con el perfil corregido. El `tls-san` se conservó por estar en `/etc/rancher/k3s/config.yaml`.
+3. Reinicio de la VM para que el kernel descargue el perfil antiguo (containerd no recarga un perfil que ya está cargado).
+4. Retirada de `appArmorProfile: Unconfined` de `apps/postgres.yaml` y recreación de `postgres-0`.
+5. Versión de k3s fijada en `infra/k3s/install.sh`, con el `tls-san` escrito en `config.yaml`.
+
+**Verificación:**
+- `postgres-0` en `1/1` en 18 segundos, ya con AppArmor activo.
+- `gosu postgres echo hola` responde al instante: el mismo arreglo resuelve los dos síntomas.
+- `/health` → `{"postgres":"ok","redis":"ok"}`. Sin pérdida de datos.
+- `dmesg`: ningún bloqueo `operation="signal"`. Los 10 bloqueos que quedan son de `comm="who"` leyendo `/etc/passwd` durante el arranque de la VM: perfil de Ubuntu para ese programa, sin relación con los contenedores.
+
+**Se mantiene como mejora permanente:** Postgres se ejecuta como UID 70 (`runAsUser`, `runAsGroup`, `fsGroup`, `runAsNonRoot`) y con `timeoutSeconds: 5` en la sonda. Nunca se ejecuta como root y no depende de `gosu` para arrancar.
 
 **Aprendizaje:**
+- Separar la **mitigación** (quitar una protección para salir del paso) de la **solución** (arreglar la causa y restaurar la protección). La mitigación se documenta como temporal y se retira en cuanto hay solución.
+- Antes de inventar un arreglo, buscar si el fallo es conocido: los mensajes exactos de `dmesg` llevaron directamente a los informes de containerd y k3s, y a la versión que lo corregía.
+- Un número no es un diagnóstico: "10 bloqueos de AppArmor" tras el arreglo resultaron no tener relación. Hay que mirar qué hay detrás.
 - El síntoma (un 503 en Traefik) apareció cinco pasos por delante de la causa (una señal bloqueada por el kernel). Seguir el camino de la petición capa a capa permitió llegar hasta ella.
 - Formular hipótesis y descartarlas con datos (IP, Hyper-V) es tan útil como confirmarlas.
 - Que la migración coincidiera en el tiempo no la convertía en la causa: correlación no es causalidad.
 - Un "Permission denied" entre procesos del mismo usuario indica una capa de seguridad por encima de los permisos normales (AppArmor, SELinux, seccomp): hay que mirar `dmesg`.
 - Un Service *headless* desaparece del DNS si no tiene pods listos; un Service normal conserva su IP.
+
+---
+
+## INC-016 · Grafana inaccesible: `ChunkLoadError` y `no available server` por falta de memoria
+**Fecha:** 2026-12-21
+**Síntoma:** al abrir Grafana, error del navegador `ChunkLoadError: Loading chunk ... failed`. Después, en algunas páginas (las más pesadas), Traefik respondía `no available server`.
+**Diagnóstico:**
+1. `ChunkLoadError` significa que el navegador no pudo descargar parte de la interfaz: o caché desactualizada, o Grafana reiniciándose mientras cargaba.
+2. `kubectl describe pod -l app.kubernetes.io/name=grafana` → `Last State: Terminated, Reason: OOMKilled`.
+3. `no available server` es el mismo mensaje de Traefik del INC-015: Grafana no estaba listo porque se estaba reiniciando.
+
+**Causa:** límite de memoria de Grafana demasiado bajo (256 Mi). Al cargar paneles con muchos gráficos lo superaba y Kubernetes lo mataba. Además, la VM tenía solo ~5,5 GB de RAM tras la migración de PC (antes 9 GB), y VS Code Server ocupaba ~1,5 GB.
+**Solución:**
+- `grafana.resources.limits.memory: 512Mi` (y `requests.memory: 192Mi`) en `monitoring/kube-prometheus-stack-values.yaml`, aplicado con `helm upgrade`.
+- RAM de la VM restaurada a 9 GB (9216 MB) en VirtualBox.
+- Docker desactivado al arrancar (`systemctl disable --now docker docker.socket`); se arranca solo para construir imágenes. VS Code se cierra cuando no se está editando.
+
+**Aprendizaje:**
+- `requests` reserva memoria; `limits` es el máximo, y superarlo provoca `OOMKilled`. Para subir el margen hay que cambiar el límite.
+- Un error en el navegador puede ser el síntoma visible de un reinicio en el servidor: comprobar `RESTARTS` y `Last State` antes de culpar al navegador.
+- Tras migrar una VM, revisar que conserva los recursos asignados.
+- `ps aux --sort=-%mem` identifica rápidamente qué consume la memoria.
+
+---
+
+## INC-017 · Prometheus ignoraba el ServiceMonitor de la API y no guardaba las métricas en disco
+**Fecha:** 2026-12-21
+**Síntoma:** en Grafana Explore, `up{namespace="app", job="api"}` devolvía `No data`, aunque la API exponía `/metrics` correctamente (`200 OK`).
+**Diagnóstico, eslabón a eslabón (ServiceMonitor → Service → Prometheus):**
+1. `kubectl get servicemonitor -n app`: el ServiceMonitor existe.
+2. `kubectl get svc api -n app --show-labels` y `-o jsonpath='{.spec.ports}'`: el Service tiene la label `app=api` y el puerto se llama `http`.
+3. `kubectl get prometheus -n monitoring -o jsonpath='{.items[0].spec.serviceMonitorSelector}'` → `{"matchLabels":{"release":"kps"}}`: Prometheus solo vigilaba los ServiceMonitors del propio chart.
+4. `helm get values kps -n monitoring`: los tres `...SelectorNilUsesHelmValues: false` **y `storageSpec`** estaban colgando de `prometheus` en lugar de `prometheus.prometheusSpec`.
+
+**Causa:** error de sangría en `monitoring/kube-prometheus-stack-values.yaml`. El YAML era válido, así que Helm no dio ningún error: simplemente colocó los ajustes donde el chart no los lee. Efecto secundario silencioso: **Prometheus guardaba las métricas en almacenamiento temporal** (`emptyDir`), sin el PVC de 5 GiB, y las habría perdido en cada reinicio.
+**Solución:** mover los cuatro ajustes dentro de `prometheusSpec` y `helm upgrade`. Verificación: selector `{}`, PVC de Prometheus de 5Gi en `Bound`, y `up{namespace="app", job="api"}` = 1 para los dos pods.
+**Aprendizaje:**
+- En YAML, un error de sangría no siempre falla: puede producir un archivo válido que significa otra cosa.
+- Comprobar lo que se aplicó de verdad: `helm get values` para Helm, `kubectl get ... -o yaml` para manifiestos.
+- Un fallo silencioso solo se descubre comprobando el resultado final (aquí, buscar la API en Prometheus), no confiando en que "no hubo errores".
+- `up` es la primera métrica a mirar para saber si Prometheus llega a un objetivo.
 
 ---
 
@@ -254,3 +298,4 @@ Además, `timeoutSeconds: 5` en la sonda de readiness. Como el StatefulSet no su
 - Repositorio `homelab-aiops` en GitHub, con push desde la VM mediante deploy key.
 - Redis (Deployment + Service), Postgres (StatefulSet + PVC + Secret) y API en FastAPI (2 réplicas, sondas de liveness y readiness, Ingress con Traefik).
 - La VM se migró a otro PC en diciembre de 2026 porque el anterior se colgaba.
+- k3s actualizado a `v1.37.4+k3s1` (containerd `v2.3.8`) para corregir el INC-015; versión fijada en `infra/k3s/install.sh`.

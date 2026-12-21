@@ -21,8 +21,6 @@ spec:
         runAsGroup: 70
         fsGroup: 70
         runAsNonRoot: true
-        appArmorProfile:
-          type: Unconfined
       containers:
         - name: postgres
           image: postgres:17-alpine
