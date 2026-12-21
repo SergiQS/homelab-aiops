@@ -160,6 +160,88 @@ sudo systemctl reload ssh
 
 ---
 
+## INC-012 · Deploy key de GitHub sin permiso de escritura
+**Fecha:** 2026-11-24
+**Síntoma:** primer intento de añadir la clave copiado de forma incorrecta; en el segundo, la deploy key quedó creada sin "Allow write access", lo que impediría el `git push` desde la VM.
+**Diagnóstico:** revisión de Settings → Deploy keys del repositorio. Con una clave de solo lectura, el `push` falla con `The key you are authenticating with has been marked as read only`.
+**Causa:** la opción de escritura no se marcó al crear la clave. Las deploy keys no se pueden editar después.
+**Solución:** borrar las deploy keys existentes (GitHub no admite la misma clave dos veces), volver a copiar la clave **pública** con `cat ~/.ssh/github_homelab.pub` y añadirla con "Allow write access". Verificación con `ssh -T git@github.com` y `git push -u origin main`.
+**Aprendizaje:** una deploy key da acceso a un único repositorio (mínimo privilegio), y su permiso de escritura se decide al crearla. Copiar siempre la clave desde la terminal y comprobar que es la `.pub`.
+
+---
+
+## INC-013 · Pod de prueba en `ErrImagePull` / `ImagePullBackOff`
+**Fecha:** 2026-11-25
+**Síntoma:** un pod temporal (`kubectl run test ...`) quedaba alternando entre `ErrImagePull` e `ImagePullBackOff`. Al relanzarlo, `AlreadyExists`.
+**Diagnóstico:** `kubectl describe pod test -n app` → en Events, fallo al descargar `redis:7.4-4-alpine`: la imagen no existe.
+**Causa:** etiqueta de imagen mal escrita (`7.4-4-alpine` en lugar de `7.4-alpine`). El `--rm` no borra un pod que nunca llegó a arrancar.
+**Solución:** `kubectl delete pod test -n app` y relanzar con la etiqueta correcta.
+**Aprendizaje:** `ErrImagePull` = falló la descarga; `ImagePullBackOff` = Kubernetes espera cada vez más antes de reintentar. Los Events de `kubectl describe` dan la causa exacta.
+
+---
+
+## INC-014 · `pip install` falla: no hay versión compatible con Python 3.14
+**Fecha:** 2026-11-26
+**Síntoma:** `No matching distribution found for psycopg-binary==3.2.3` al instalar las dependencias de la API en la VM.
+**Diagnóstico:** el mensaje lista las versiones disponibles, todas a partir de la 3.2.10.
+**Causa:** Ubuntu 26.04 trae Python 3.14 y las versiones fijadas eran anteriores; no existen paquetes compilados (*wheels*) para esa versión de Python. FastAPI (vía `pydantic-core`) y `uvicorn` habrían fallado igual.
+**Solución:** actualizar a versiones con *wheels* para 3.14 (`fastapi 0.121.3`, `uvicorn 0.38.0`, `psycopg 3.2.13`) y cambiar el Dockerfile a `python:3.14-slim` para igualar desarrollo y producción.
+**Aprendizaje:** fijar versiones evita sorpresas, pero hay que revisarlas cuando cambia el entorno. Desarrollo y producción deben usar la misma versión del lenguaje.
+
+---
+
+## INC-015 · API caída (503) por AppArmor bloqueando señales dentro de los contenedores
+**Fecha:** 2026-12-21
+**Contexto:** la VM se había migrado a otro PC porque el anterior se colgaba (apagados bruscos de la VM).
+**Síntoma:** `curl http://localhost/health` → `503 Service Unavailable` con el texto `no available server`.
+
+**Diagnóstico, siguiendo el camino de la petición de fuera hacia dentro:**
+1. `curl -v`: la conexión al puerto 80 funciona; el 503 y `no available server` los devuelve **Traefik** → la regla del Ingress existe, pero el Service no tiene pods disponibles.
+2. Hipótesis descartada: cambio de IP tras la migración. La `EXTERNAL-IP` de Traefik y la IP de `enp0s3` coinciden (la MAC se conservó).
+3. `kubectl get pods -n app`: la API en `CrashLoopBackOff`; `postgres-0` en `Running` pero `0/1`.
+4. `kubectl logs deploy/api`: `failed to resolve host 'postgres'` al arrancar (`lifespan`).
+5. `nslookup` desde un pod `busybox`: `redis` se resuelve y `postgres` no → el DNS funciona. El Service de Postgres es *headless*: sin pods listos, su nombre no existe.
+6. `kubectl describe pod postgres-0`: la sonda falla con `/run/postgresql:5432 - no response`.
+7. `kubectl exec postgres-0 -- ps aux`: no hay procesos de Postgres, solo `gosu` (PID 1) con ~1 h de CPU en ~1 h de vida → atascado al 100 % de CPU en el cambio de usuario. Prueba aislada: `gosu postgres echo hola` también se cuelga.
+8. Hipótesis descartada: VirtualBox sobre Hyper-V. El motor de ejecución es VT-x.
+9. Mitigación parcial: arrancar Postgres como UID 70 (`securityContext.runAsUser`) para evitar `gosu`. Postgres arranca y recupera los datos (`redo done` sin errores), pero aborta con `FATAL: could not signal for checkpoint: Permission denied` y queda en `recovery mode`.
+10. `sudo dmesg | grep 'apparmor="DENIED"'`: `operation="signal" profile="cri-containerd.apparmor.d" signal=urg peer="cri-containerd.apparmor.d//&unconfined"`.
+
+**Causa:** el perfil AppArmor que k3s aplica a los contenedores bloquea el envío de la señal **SIGURG** entre procesos del propio contenedor, porque la etiqueta del proceso destino (`//&unconfined`) no coincide exactamente con la del perfil. Postgres usa SIGURG para comunicarse entre sus procesos, y los programas en Go (como `gosu`) la usan para repartir trabajo entre hilos: **un mismo fallo, dos síntomas**. Probablemente lo desencadenó una actualización del sistema aplicada al reiniciar la VM, no la migración en sí (causa raíz exacta pendiente de confirmar).
+
+**Cadena de fallos:**
+```
+AppArmor bloquea SIGURG → Postgres no termina la recuperación → pod no Ready
+→ el nombre "postgres" desaparece del DNS → la API no arranca (CrashLoopBackOff)
+→ Service "api" sin endpoints → Traefik responde 503
+```
+
+**Solución (mitigación):** en `apps/postgres.yaml`, a nivel de pod:
+```yaml
+securityContext:
+  runAsUser: 70
+  runAsGroup: 70
+  fsGroup: 70
+  runAsNonRoot: true
+  appArmorProfile:
+    type: Unconfined
+```
+Además, `timeoutSeconds: 5` en la sonda de readiness. Como el StatefulSet no sustituye un pod que no está listo, hubo que borrar `postgres-0` a mano tras cada `apply`. Después, `kubectl rollout restart deployment/api`. Resultado: `postgres-0` en `1/1` y `/health` responde `{"postgres":"ok","redis":"ok"}`. Sin pérdida de datos.
+
+**Pendiente:**
+- Confirmar qué actualización lo provocó (`uname -r`, historial de `apt`).
+- Solución definitiva: actualizar k3s o el componente afectado y **quitar** `appArmorProfile: Unconfined`, que reduce el aislamiento de Postgres.
+- Revisar otras imágenes que usen `gosu` o programas en Go antes de desplegarlas.
+
+**Aprendizaje:**
+- El síntoma (un 503 en Traefik) apareció cinco pasos por delante de la causa (una señal bloqueada por el kernel). Seguir el camino de la petición capa a capa permitió llegar hasta ella.
+- Formular hipótesis y descartarlas con datos (IP, Hyper-V) es tan útil como confirmarlas.
+- Que la migración coincidiera en el tiempo no la convertía en la causa: correlación no es causalidad.
+- Un "Permission denied" entre procesos del mismo usuario indica una capa de seguridad por encima de los permisos normales (AppArmor, SELinux, seccomp): hay que mirar `dmesg`.
+- Un Service *headless* desaparece del DNS si no tiene pods listos; un Service normal conserva su IP.
+
+---
+
 ## Estado al cierre de la Fase 0
 - VM operativa en modo puente, accesible por SSH con clave ed25519.
 - Acceso por contraseña y login de root desactivados (`/etc/ssh/sshd_config.d/00-seguridad.conf`).
@@ -169,3 +251,6 @@ sudo systemctl reload ssh
 
 ## Fase 1 (en curso)
 - k3s instalado: nodo `Ready`, pods del sistema en `Running` (~1 GB de RAM en reposo).
+- Repositorio `homelab-aiops` en GitHub, con push desde la VM mediante deploy key.
+- Redis (Deployment + Service), Postgres (StatefulSet + PVC + Secret) y API en FastAPI (2 réplicas, sondas de liveness y readiness, Ingress con Traefik).
+- La VM se migró a otro PC en diciembre de 2026 porque el anterior se colgaba.
