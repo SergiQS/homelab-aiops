@@ -1,0 +1,48 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: chaos-injector
+  namespace: chaos
+spec:
+  # Starts at 10:00; the injector then waits a random 0-12 h, so the failure
+  # lands at an unpredictable time between 10:00 and 22:00.
+  schedule: "0 10 * * *"
+  timeZone: Europe/Madrid
+  suspend: false            # kill switch: set to true to stop all chaos
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0           # never retry: a retry would inject a second failure
+      activeDeadlineSeconds: 45000  # 12 h max delay + 10 min chaos + margin
+      template:
+        metadata:
+          labels:
+            app: chaos-injector
+        spec:
+          serviceAccountName: chaos-injector
+          restartPolicy: Never
+          terminationGracePeriodSeconds: 60
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+          containers:
+            - name: injector
+              image: homelab-chaos:0.1.0
+              imagePullPolicy: Never
+              env:
+                - name: CHAOS_NAMESPACE
+                  value: app
+                - name: CHAOS_DURATION_SECONDS
+                  value: "600"
+                - name: CHAOS_MAX_START_DELAY_SECONDS
+                  value: "43200"
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false

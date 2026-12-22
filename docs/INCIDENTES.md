@@ -323,6 +323,66 @@ Redis caído → cache.ping() tarda >1 s (timeout + 3 reintentos) → readiness 
 
 ---
 
+## INC-019 · `NodeClockNotSynchronising`: el reloj de la VM se atrasaba decenas de segundos
+**Fecha:** 2026-12-22
+**Origen:** primera alerta real recibida en Telegram, de las reglas por defecto de kube-prometheus-stack (no provocada).
+**Síntoma:** `NodeClockNotSynchronising` (warning): `min_over_time(node_timex_sync_status[5m]) == 0 and node_timex_maxerror_seconds >= 16`.
+**Diagnóstico:**
+- `chronyc sources -v`: los 5 servidores NTS de Canonical alcanzables (`Reach 377`) y uno seleccionado (`^*`). La red y el servicio funcionaban.
+- `chronyc tracking`: `System time: 32.37 seconds slow` y `RMS offset: 15.0 seconds`. El reloj de la VM daba saltos hacia atrás y chrony los corregía despacio.
+
+**Causa:** las VMs pierden tiempo cuando dejan de ejecutarse un rato (anfitrión suspendido, VM pausada o CPU saturada). Ubuntu configura chrony para **saltar** la hora solo durante el arranque; después solo la **ajusta suavemente** (*slew*), y con 30 s de desviación eso tarda minutos, durante los cuales el kernel informa de reloj no sincronizado. Causa probable de los saltos: el PC nuevo no tenía desactivada la suspensión de Windows (se configuró en el PC viejo y no se traslada al migrar la VM).
+**Solución:**
+- `/etc/chrony/conf.d/homelab.conf` con `makestep 1 -1` (saltar siempre que la desviación supere 1 s), `systemctl restart chrony` y `chronyc makestep`. Guardado en `infra/vm/chrony-homelab.conf`.
+- Suspensión e hibernación de Windows desactivadas en el PC nuevo (`powercfg`).
+- Verificación: `System time` en milisegundos y alerta **RESOLVED** en Telegram.
+
+**Aprendizaje:**
+- La primera alerta que no provoqué yo: las reglas por defecto del chart cubren problemas en los que no había pensado.
+- Un reloj desviado descuadra logs, métricas y certificados: sin hora fiable no se pueden correlacionar fuentes al diagnosticar.
+- Distinguir "no llega al servidor de hora" (red) de "llega pero corrige despacio" (configuración): `chronyc sources` frente a `chronyc tracking`.
+- Al migrar una VM, la configuración del anfitrión (suspensión, arranque automático) no viaja con ella.
+- El `runbook_url` de las alertas del chart enlaza una guía de diagnóstico: modelo para los runbooks de la Fase 4.
+
+---
+
+## INC-020 · El inyector de caos destapa tres fallos en las reglas de alerta ✅ resuelto
+**Fecha:** 2026-12-22
+**Origen:** primeras ejecuciones del inyector de caos (`chaos/run-now.sh`) contrastando las alertas recibidas con las `expected_alerts` de cada escenario.
+
+**Resultados de la primera ronda:**
+| Escenario | Esperado | Recibido |
+|---|---|---|
+| `kill-api-pod` | ninguna | ninguna ✅ |
+| `redis-down` | `ApiCacheDegraded` | ✅ (tras añadir tráfico sintético) |
+| `bad-image` | `PodImagePullFailing` | ✅ |
+| `postgres-down` | `PostgresNotReady`, `ApiNoReadyPods` | solo `ApiNoReadyPods` ❌, y además `ApiHighErrorRate` (40 %) ⚠️ |
+
+**Fallo 1 · Sin tráfico, el caos es invisible.** La primera prueba de `redis-down` no generó ninguna alerta: `ApiCacheDegraded` cuenta errores de caché, que solo existen si alguien pide `/items`. **Solución:** generador de tráfico sintético (`apps/loadgen.yaml`): un pod con `curl` que pide `/items` cada 2 s **a través de Traefik**, como un usuario real.
+
+**Fallo 2 · `PostgresNotReady` no podía saltar al desaparecer el pod.** La regla usaba `kube_pod_status_ready{pod="postgres-0"} == 0`. Al escalar el StatefulSet a 0, el pod deja de existir y su serie desaparece; una serie inexistente no vale 0, así que la condición nunca se cumplía. **Solución:** preguntar al StatefulSet, que sigue existiendo: `kube_statefulset_status_replicas_ready{statefulset="postgres"} < 1`. Cubre tanto "pod caído" como "pod arrancado pero sin responder" (INC-015).
+
+**Fallo 3 · `ApiHighErrorRate` contaba las sondas de Kubernetes.** Con la API fuera del servicio, las peticiones de usuarios se quedan en Traefik, pero kubelet sigue llamando a `/ready` (que responde 503) y a `/livez` (200). La tasa de errores era sobre todo tráfico de sondas: la alerta saltó por accidente y medía algo distinto de lo que ven los usuarios. **Solución:** excluir `/livez|/ready|/health` del numerador y del denominador.
+
+**Errores al aplicar las correcciones (detectados revisando lo aplicado):**
+- La nueva `PostgresNotReady` llegó a Telegram sin `severity` ni descripción: al sustituirla se perdieron `labels` y `annotations`.
+- Las reglas nuevas se añadieron sin borrar las antiguas: dos `ApiHighErrorRate` y dos `PostgresNotReady`. Prometheus no da error con nombres duplicados; las evalúa todas. Detectado porque el `Source` de la alerta seguía mostrando la consulta antigua. Comprobación: `kubectl get prometheusrule homelab-app -n app -o yaml | grep "alert:" | sort | uniq -c`.
+
+**Verificación final:** `postgres-down` → `PostgresNotReady` y `ApiNoReadyPods`, ambas con severidad y descripción, y sin `ApiHighErrorRate` (las peticiones de usuarios no llegan a la API, y ese caso lo cubre `ApiNoReadyPods`).
+
+**Otros descubrimientos del diseño del inyector:**
+- Las alertas del chart para despliegues atascados tardan ~25 min (10 min de `progressDeadlineSeconds` + 15 min de `for`): con fallos de 10 min nunca saltarían. Se añadió `PodImagePullFailing` (`ErrImageNeverPull` incluido, por `imagePullPolicy: Never`).
+- El RESOLVED llega hasta 5 min tarde por `group_interval: 5m` de Alertmanager.
+
+**Aprendizaje:**
+- Una regla de alerta que nunca se ha visto saltar no es de fiar: el caos sirve tanto para probar la aplicación como la monitorización.
+- "No existe" no es "vale 0" en PromQL: las alertas sobre objetos que pueden desaparecer deben apoyarse en su controlador (StatefulSet, Deployment).
+- Una tasa de errores debe medir lo que ven los usuarios: excluir el tráfico interno (sondas, métricas).
+- Sin tráfico no hay señal: la monitorización basada en peticiones necesita tráfico sintético.
+- `ApiNoReadyPods` y `ApiHighErrorRate` se complementan: una mira a Kubernetes (fallo antes de llegar a la API) y otra a la API (fallos dentro de ella).
+
+---
+
 ## Estado al cierre de la Fase 0
 - VM operativa en modo puente, accesible por SSH con clave ed25519.
 - Acceso por contraseña y login de root desactivados (`/etc/ssh/sshd_config.d/00-seguridad.conf`).
@@ -335,4 +395,6 @@ Redis caído → cache.ping() tarda >1 s (timeout + 3 reintentos) → readiness 
 - Repositorio `homelab-aiops` en GitHub, con push desde la VM mediante deploy key.
 - Redis (Deployment + Service), Postgres (StatefulSet + PVC + Secret) y API en FastAPI (2 réplicas, sondas de liveness y readiness, Ingress con Traefik).
 - La VM se migró a otro PC en diciembre de 2026 porque el anterior se colgaba.
+- Fase 2 completa: métricas (Prometheus, ServiceMonitor de la API), logs y eventos de Kubernetes (Loki + Alloy), Grafana, alertas propias a Telegram.
+- Fase 3: inyector de caos (CronJob diario con RBAC limitado a `app`), cuatro escenarios validados y tráfico sintético.
 - k3s actualizado a `v1.37.4+k3s1` (containerd `v2.3.8`) para corregir el INC-015; versión fijada en `infra/k3s/install.sh`.

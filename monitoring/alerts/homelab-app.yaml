@@ -9,16 +9,16 @@ spec:
       rules:
         - alert: ApiHighErrorRate
           expr: |
-            (sum(rate(http_requests_total{namespace="app", status=~"5.."}[5m])) or vector(0))
+            (sum(rate(http_requests_total{namespace="app", path!~"/livez|/ready|/health", status=~"5.."}[5m])) or vector(0))
             /
-            sum(rate(http_requests_total{namespace="app"}[5m]))
+            sum(rate(http_requests_total{namespace="app", path!~"/livez|/ready|/health"}[5m]))
             > 0.05
           for: 5m
           labels:
             severity: critical
           annotations:
             summary: "API error rate above 5%"
-            description: "{{ $value | humanizePercentage }} of API requests are failing with 5xx."
+            description: "{{ $value | humanizePercentage }} of user requests are failing with 5xx."
 
         - alert: ApiCacheDegraded
           expr: sum(rate(items_cache_total{namespace="app", result="error"}[2m])) > 0
@@ -39,10 +39,19 @@ spec:
             description: "Deployment api has 0 available replicas: every request gets 503 from Traefik."
 
         - alert: PostgresNotReady
-          expr: kube_pod_status_ready{namespace="app", pod="postgres-0", condition="true"} == 0
+          expr: kube_statefulset_status_replicas_ready{namespace="app", statefulset="postgres"} < 1
           for: 2m
           labels:
             severity: critical
           annotations:
             summary: "Postgres is not ready"
-            description: "postgres-0 has not been ready for 2 minutes; the API cannot start or serve /items."
+            description: "The postgres StatefulSet has no ready pods; the API cannot start or serve /items."
+
+        - alert: PodImagePullFailing
+          expr: sum by (pod) (kube_pod_container_status_waiting_reason{namespace="app", reason=~"ErrImagePull|ImagePullBackOff|ErrImageNeverPull"}) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Pod {{ $labels.pod }} cannot pull its image"
+            description: "A new version cannot start. Old pods keep serving, but the rollout is stuck."
