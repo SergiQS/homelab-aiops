@@ -1,78 +1,99 @@
 # homelab-aiops
 
-Homelab que se rompe a propósito cada día, con monitorización completa y un agente de IA que diagnostica los fallos y, cuando son conocidos, los resuelve solo.
+A homelab that breaks on purpose every day, with full observability and an AI agent that diagnoses failures and fixes the ones it already knows.
 
-Proyecto de aprendizaje orientado a roles DevOps / Cloud Engineer: infraestructura, Kubernetes, observabilidad, chaos engineering y automatización con IA.
+Learning project aimed at DevOps / Cloud Engineer roles: infrastructure, Kubernetes, observability, chaos engineering and AI-driven automation.
 
-> **Estado:** Fase 1 en curso (k3s instalado).
+> **Status:** Phase 2 in progress (metrics and logs done; alerting in progress).
 
-## Arquitectura
+## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph PC["PC de casa · Windows 10 Pro"]
+    subgraph PC["Home PC · Windows"]
         subgraph VM["VM homelab · Ubuntu Server 26.04 (VirtualBox)"]
             K3S["k3s"]
-            APP["App de prueba<br/>API + Postgres + Redis"]
-            MON["Prometheus · Loki<br/>Grafana · Alertmanager"]
-            CHAOS["Inyector de caos"]
-            AGENT["Agente IA"]
+            APP["Test app<br/>FastAPI + Postgres + Redis"]
+            MON["Prometheus · Loki · Alloy<br/>Grafana · Alertmanager"]
+            CHAOS["Chaos injector"]
+            AGENT["AI agent"]
         end
     end
-    LAPTOP["Portátil"] -- "SSH vía Tailscale" --> VM
-    CHAOS -- "rompe" --> APP
-    APP -- "métricas y logs" --> MON
-    MON -- "alerta" --> AGENT
-    AGENT -- "consulta" --> RUNBOOKS[("Runbooks")]
-    AGENT -- "acciones predefinidas" --> APP
-    AGENT -- "aviso" --> CHAT["Telegram / Discord"]
+    LAPTOP["Laptop"] -- "SSH over Tailscale" --> VM
+    CHAOS -- "breaks" --> APP
+    APP -- "metrics and logs" --> MON
+    MON -- "alert" --> AGENT
+    AGENT -- "looks up" --> RUNBOOKS[("Runbooks")]
+    AGENT -- "predefined actions" --> APP
+    MON -- "notification" --> CHAT["Telegram"]
 ```
 
-El diagrama muestra el objetivo final; las piezas de las fases 2 a 6 aún no existen (ver tabla de fases).
+The diagram shows the target design; the chaos injector and the AI agent (phases 3 to 6) do not exist yet.
 
-## Fases
+## Phases
 
-| Fase | Contenido | Estado |
+| Phase | Scope | Status |
 |---|---|---|
-| 0 | VM, red, SSH con claves, IP fija, acceso remoto con Tailscale | ✅ |
-| 1 | k3s + app de prueba (API en Python, Postgres, Redis) | 🔄 |
-| 2 | Observabilidad: Prometheus, Grafana, Loki, Alertmanager | ⏳ |
-| 3 | Inyector de caos: un fallo aleatorio al día, con registro | ⏳ |
-| 4 | Runbooks: resolución manual y documentada de cada incidente | ⏳ |
-| 5 | Agente IA en modo solo lectura: diagnóstico y aviso | ⏳ |
-| 6 | Auto-remediación con lista cerrada de acciones | ⏳ |
-| 7 | Métricas de resultado: aciertos del agente y tiempo de resolución | ⏳ |
+| 0 | VM, networking, key-only SSH, fixed IP, remote access with Tailscale | ✅ |
+| 1 | k3s + test app (FastAPI, Postgres, Redis), Traefik ingress | ✅ |
+| 2 | Observability: Prometheus, Grafana, Loki, Alloy, Alertmanager → Telegram | 🔄 |
+| 3 | Chaos injector: one random failure per day, with a ground-truth log | ⏳ |
+| 4 | Runbooks: manual, documented resolution of every incident | ⏳ |
+| 5 | Read-only AI agent: diagnosis and notification | ⏳ |
+| 6 | Auto-remediation from a closed list of actions, with human approval for anything new | ⏳ |
+| 7 | Outcome metrics: agent accuracy and time to resolution | ⏳ |
 
-## Decisiones de diseño
+## Stack
 
-- **VM en lugar de arranque dual:** el homelab tiene que estar siempre encendido para que el caos y la monitorización funcionen, y el PC lo comparte con otro uso (juegos). La VM permite pausarla sin apagar Windows y ofrece instantáneas para volver atrás.
-- **VirtualBox en lugar de Hyper-V:** con Hyper-V activado, Windows funciona siempre sobre el hipervisor, lo que afecta al rendimiento en juegos y a algunos anticheat.
-- **k3s en lugar de Kubernetes completo:** misma API y conceptos, con una fracción del consumo de memoria (~1 GB en reposo).
-- **Modelo de IA por API, no local:** con 16 GB de RAM compartidos no cabe un modelo útil junto al resto del stack.
-- **El agente no ejecuta comandos libres:** solo puede elegir entre acciones predefinidas y probadas, con umbral de confianza, modo de prueba y registro de todo lo que hace.
+| Layer | Component | Notes |
+|---|---|---|
+| Kubernetes | k3s `v1.37.4+k3s1` | Single node; version pinned in `infra/k3s/install.sh` (see INC-015) |
+| Ingress | Traefik | Bundled with k3s |
+| App | FastAPI API (2 replicas), Postgres 17 (StatefulSet + PVC), Redis 7.4 | Namespace `app` |
+| Metrics | kube-prometheus-stack `96.9.1` | Prometheus, Alertmanager, Grafana, kube-state-metrics, node-exporter |
+| Logs | Loki `22.6.0` (grafana-community chart, monolithic) + Alloy `1.17.0` | Container logs and Kubernetes events, 7-day retention |
+| Alerts | Alertmanager → Telegram bot | |
 
-## Estructura del repositorio
+## Design decisions
+
+- **A VM instead of dual boot.** The homelab must run all the time for chaos and monitoring to make sense, and the PC is shared for gaming. The VM can be paused without shutting Windows down, and snapshots make rollbacks trivial.
+- **VirtualBox instead of Hyper-V.** With Hyper-V enabled, Windows always runs on top of the hypervisor, which hurts gaming performance and some anti-cheat systems.
+- **k3s instead of full Kubernetes.** Same API and concepts at a fraction of the memory (~1 GB idle).
+- **Postgres is critical, Redis is not.** If Redis goes down, the API serves from Postgres and keeps answering `200`; the outage shows up as `items_cache_total{result="error"}`. Redis uses short timeouts and no retries so an outage costs milliseconds, not seconds (INC-018).
+- **Three probe endpoints.** `/livez` (is the process alive? → liveness), `/ready` (can it serve traffic? only Postgres → readiness), `/health` (status of every dependency → humans and monitoring). An optional dependency must never take a pod out of service.
+- **Non-root containers.** The API runs as UID 10001 and Postgres as UID 70, both with `runAsNonRoot: true`.
+- **Secrets never in git.** Postgres credentials, the Grafana admin password and the Telegram bot token are Kubernetes Secrets created from the command line.
+- **Loki indexes labels only.** Cheap enough for a 9 GB VM. Labels are kept low-cardinality (namespace, pod, container, app).
+- **AI model through an API, not local.** 16 GB of shared RAM cannot fit a useful model next to the rest of the stack.
+- **The agent never runs free-form commands.** Three tiers: (1) a closed list of read-only diagnostic commands it may run freely; (2) remediation actions taken from runbooks, only when the failure matches a known incident; (3) anything else is escalated to a human with what it tried, what it found and what it wants to run — approved commands can then become runbooks.
+
+## Repository layout
 
 ```
-infra/        # configuración de la VM, k3s y Windows
-apps/         # app de prueba (manifiestos de Kubernetes)
-monitoring/   # configuración, paneles y reglas de alerta
-chaos/        # scripts de fallos y programador
-runbooks/     # un archivo por incidente conocido
-agent/        # agente en Python
-docs/         # registro de incidentes y documentación
+infra/        # VM, k3s and Windows host configuration
+apps/         # test app: Kubernetes manifests and API source
+monitoring/   # Helm values for Prometheus/Grafana, Loki and Alloy
+chaos/        # failure scripts and scheduler (phase 3)
+runbooks/     # one file per known incident (phase 4)
+agent/        # Python AI agent (phase 5)
+docs/         # incident log and documentation
 ```
 
-## Incidentes
+## Incidents
 
-Todos los problemas reales encontrados durante el proyecto se documentan en [`docs/INCIDENTES.md`](docs/INCIDENTES.md) con el formato síntoma → diagnóstico → causa → solución → aprendizaje.
+Every real problem found during the project is documented in [`docs/INCIDENTES.md`](docs/INCIDENTES.md) (in Spanish) as symptom → diagnosis → cause → fix → lessons learned. Highlights:
 
-## Entorno
+- **INC-015** — The API returned 503 after the VM was migrated to a new PC. Root cause: a regression in Ubuntu 26.04 kernels made AppArmor block signals between processes in the same container, so Postgres could not finish crash recovery. Traced layer by layer from Traefik down to a `dmesg` audit line; mitigated, then fixed by upgrading k3s to a release with the patched containerd profile.
+- **INC-018** — A chaos test showed that stopping Redis (a non-critical cache) took the whole API down: client retries made health checks slower than the readiness probe timeout. Fixed with a dedicated readiness endpoint and a fail-fast Redis client. Verifying the fix also exposed a metric that never incremented (`.inc` without parentheses).
 
-| Componente | Detalle |
+## Environment
+
+| Component | Details |
 |---|---|
-| Host | Intel Core 6.ª gen (4 núcleos), 16 GB RAM, SSD 250 GB + HDD 1 TB |
-| Hipervisor | VirtualBox 7.2 |
-| VM | Ubuntu Server 26.04 LTS · 3 vCPU · 9 GB RAM · 80 GB |
-| Kubernetes | k3s (nodo único) |
-| Acceso | SSH con clave ed25519, sin contraseña, a través de Tailscale |
+| Host | Windows PC, VirtualBox 7.2 |
+| VM | Ubuntu Server 26.04 LTS · 3 vCPU · 9 GB RAM · 80 GB disk |
+| Access | Ed25519 SSH keys only, via Tailscale |
+
+## Commit convention
+
+[Conventional Commits](https://www.conventionalcommits.org/): `feat`, `fix`, `docs`, `chore`, with an optional scope, e.g. `fix(api): ...`.
