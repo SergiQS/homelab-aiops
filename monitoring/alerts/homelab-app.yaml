@@ -1,0 +1,48 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: homelab-app
+  namespace: app
+spec:
+  groups:
+    - name: homelab-app
+      rules:
+        - alert: ApiHighErrorRate
+          expr: |
+            (sum(rate(http_requests_total{namespace="app", status=~"5.."}[5m])) or vector(0))
+            /
+            sum(rate(http_requests_total{namespace="app"}[5m]))
+            > 0.05
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "API error rate above 5%"
+            description: "{{ $value | humanizePercentage }} of API requests are failing with 5xx."
+
+        - alert: ApiCacheDegraded
+          expr: sum(rate(items_cache_total{namespace="app", result="error"}[2m])) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Redis unavailable: API serving from Postgres"
+            description: "Cache errors at {{ $value | humanize }}/s. The API still answers, but slower."
+
+        - alert: ApiNoReadyPods
+          expr: kube_deployment_status_replicas_available{namespace="app", deployment="api"} == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "API has no ready pods"
+            description: "Deployment api has 0 available replicas: every request gets 503 from Traefik."
+
+        - alert: PostgresNotReady
+          expr: kube_pod_status_ready{namespace="app", pod="postgres-0", condition="true"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Postgres is not ready"
+            description: "postgres-0 has not been ready for 2 minutes; the API cannot start or serve /items."
