@@ -7,8 +7,11 @@ from contextlib import asynccontextmanager
 import psycopg
 import redis
 from fastapi import FastAPI, HTTPException, Request, Response
-from pydantic import BaseModel
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from pydantic import BaseModel
+from redis.backoff import NoBackoff
+from redis.retry import Retry
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("api")
 
@@ -16,11 +19,24 @@ DB_HOST = os.environ.get("DB_HOST", "postgres")
 REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
 CACHE_KEY = "item:all"
 CACHE_TTL = 30  # secs
-REQUESTS = Counter ("http_requests_total", "total HTTP requests", ["method", "path", "status"])
-LATENCY = Histogram("http_request_duration_seconds","HTTP requests latency in seconds", ["method", "path"],)
+REQUESTS = Counter(
+    "http_requests_total", "total HTTP requests", ["method", "path", "status"]
+)
+LATENCY = Histogram(
+    "http_request_duration_seconds",
+    "HTTP requests latency in seconds",
+    ["method", "path"],
+)
 CACHE = Counter("items_cache_total", "Cache lookups for /items", ["result"])
 
-cache = redis.Redis(host=REDIS_HOST, port=6379, socket_timeout=2, decode_responses=True)
+cache = redis.Redis(
+    host=REDIS_HOST,
+    port=6379,
+    socket_connect_timeout=0.5,
+    socket_timeout=0.5,
+    retry=Retry(NoBackoff(), 0),
+    decode_responses=True,
+)
 
 
 def db_conn():
@@ -46,13 +62,14 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="homelab-api", lifespan=lifespan)
 
+
 @app.middleware("http")
 async def metric_middleware(request: Request, call_next):
     """Records count and latency of every request, labelled by route template."""
     if request.url.path == "/metrics":
         return await call_next(request)
     start = time.perf_counter()
-    status = 500 # if the handler raises, the request counts as a server error
+    status = 500  # if the handler raises, the request counts as a server error
     try:
         response = await call_next(request)
         status = response.status_code
@@ -62,23 +79,38 @@ async def metric_middleware(request: Request, call_next):
         path = route.path if route else "unmatched"
         REQUESTS.labels(request.method, path, str(status)).inc()
         LATENCY.labels(request.method, path).observe(time.perf_counter() - start)
+
+
 @app.get("/metrics", include_in_schema=False)
 def metrics():
-        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
-    
-    
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
 class ItemIn(BaseModel):
-   name:str
-   
+    name: str
+
+
 @app.get("/livez")
 def livez():
     """The process is alive. Does not check dependencies."""
     return {"status": "ok"}
 
 
+@app.get("/ready")
+def ready():
+    """Can this pod serve traffic? Only citrical dependencies (Postgres)."""
+    try:
+        with db_conn() as conn:
+            conn.execute("SELECT 1")
+    except Exception as e:
+        log.error("not ready,postgres not responding: %s", e)
+        raise HTTPException(status_code=503, detail={"postgres": "error"})
+    return {"status": "ready"}
+
+
 @app.get("/health")
 def health():
-    """Dependencies status.Postgres is critical; Redis is not."""
+    """Dependencies status. Postgres is critical; Redis is not."""
     status = {}
     try:
         with db_conn() as conn:
@@ -102,12 +134,12 @@ def health():
 def list_items():
     try:
         cached = cache.get(CACHE_KEY)
-        if isinstance (cached, str):
+        if isinstance(cached, str):
             CACHE.labels("hit").inc()
             return {"source": "cache", "items": json.loads(cached)}
         CACHE.labels("miss").inc()
     except redis.RedisError as e:
-        CACHE.labels("error").inc
+        CACHE.labels("error").inc()
         log.warning("redis unavailable, falling back to postgres: %s", e)
 
     with db_conn() as conn:
@@ -120,7 +152,7 @@ def list_items():
         cache.setex(CACHE_KEY, CACHE_TTL, json.dumps(items))
     except redis.RedisError:
         pass
-    return {"source": "postgre", "items": items}
+    return {"source": "postgres", "items": items}
 
 
 @app.post("/items", status_code=201)

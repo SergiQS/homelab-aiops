@@ -20,7 +20,7 @@ spec:
         runAsUser: 10001
       containers:
         - name: api
-          image: homelab-api:0.2.1
+          image: homelab-api:0.3.1
           imagePullPolicy: Never
           ports:
             - containerPort: 8000
@@ -48,10 +48,11 @@ spec:
             periodSeconds: 15
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: 8000
             initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 2
 ---
 apiVersion: v1
 kind: Service

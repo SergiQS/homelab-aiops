@@ -286,6 +286,43 @@ AppArmor bloquea SIGURG → Postgres no termina la recuperación → pod no Read
 
 ---
 
+## INC-018 · Fallo en cascada: la caída de Redis (no crítico) tumbaba toda la API ✅ resuelto
+**Fecha:** 2026-12-21 (detectado) / 2026-12-22 (resuelto)
+**Origen:** prueba de caos provocada: `kubectl scale deployment redis -n app --replicas=0` con tráfico continuo hacia `/items`.
+**Comportamiento esperado:** degradación controlada. Sin Redis, `/items` responde desde Postgres (`200`) y el contador `items_cache_total{result="error"}` sube.
+**Síntoma:** los dos pods de la API pasaron a `0/1` y `curl http://localhost/items` devolvía `503 no available server` (Traefik). Las métricas de la API no mostraban errores: las peticiones no llegaban a la API.
+
+**Diagnóstico:**
+1. Primer intento invalidado: el bucle de tráfico se había parado antes de apagar Redis, así que la caída a 0 de las gráficas era falta de tráfico. Se repitió la prueba con dos terminales.
+2. Con tráfico real: pods de la API `0/1` y `503` de Traefik durante el apagón.
+3. Medición de cuánto tarda redis-py en fallar con la configuración original (`socket_timeout=2`): **3,7 s** con conexión rechazada y **8,4 s** sin respuesta. Por defecto la librería reintenta **3 veces** con *backoff* exponencial.
+
+**Causa:** `/health` (usado como readiness) llamaba a `cache.ping()`, que tardaba varios segundos en fallar; la sonda tiene un `timeoutSeconds` de 1 s por defecto. Los pods dejaban de estar listos, el Service se quedaba sin endpoints y Traefik respondía 503. Una dependencia **opcional** se había convertido en **crítica** por un timeout.
+```
+Redis caído → cache.ping() tarda >1 s (timeout + 3 reintentos) → readiness falla
+→ pods de la API no Ready → Service sin endpoints → Traefik 503 en todas las peticiones
+```
+
+**Solución (imagen `homelab-api:0.3.0`):**
+- Endpoint **`/ready`** solo con dependencias críticas (Postgres), usado por la readiness (`timeoutSeconds: 2`). `/livez` para la liveness y `/health` para humanos y monitorización.
+- Cliente de Redis que falla rápido: `socket_connect_timeout=0.5`, `socket_timeout=0.5`, `retry=Retry(NoBackoff(), 0)`.
+
+**Fallo de observabilidad encontrado al verificar (corregido en `0.3.1`):** durante el apagón, `/items` respondía `200` pero `items_cache_total{result="error"}` se quedaba en 0. Causa: `CACHE.labels("error").inc` **sin paréntesis**. Python no da error: menciona el método sin llamarlo. La serie existía (la crea `.labels()`) pero nunca subía, así que **la métrica decía "sin errores" durante una caída real**. Ruff lo detecta con la regla B018 (grupo `B`, *bugbear*).
+
+**Verificación final (`0.3.1`):** con Redis apagado, los pods de la API siguen `1/1`, `/items` responde `200` y la línea `error` sube a la misma altura que `/items`, sustituyendo a `hit`. Al volver Redis, `hit` se recupera y `error` vuelve a 0.
+
+**Observación:** sin Redis, el rendimiento del bucle bajó de ~1,9 a ~0,65 peticiones/s: cada petición espera 0,5 s en `cache.get` y otros 0,5 s en `cache.setex` (en Kubernetes, un Service sin pods deja la conexión colgada hasta el timeout en lugar de rechazarla). Mejora pendiente: no llamar a `setex` si `get` acaba de fallar, o un *circuit breaker*.
+
+**Aprendizaje:**
+- La readiness debe comprobar solo lo imprescindible para atender peticiones; las dependencias opcionales no deben poder sacar un pod del servicio.
+- Las librerías reintentan por defecto: el timeout efectivo puede ser muy superior al configurado. Medirlo.
+- Cuando el fallo ocurre antes de llegar a la aplicación (Traefik), sus métricas no lo ven: hay que medir también en la entrada.
+- Una métrica que nunca se ha visto cambiar no es de fiar: provocar el fallo y comprobar que la métrica lo refleja.
+- Antes de buscar causas complejas, descartar las sencillas (¿había tráfico? ¿está desplegada la versión correcta? ¿he editado el archivo correcto?). `kubectl diff` antes de `apply`.
+- Encontrado con una prueba de caos antes de que ocurriera de verdad.
+
+---
+
 ## Estado al cierre de la Fase 0
 - VM operativa en modo puente, accesible por SSH con clave ed25519.
 - Acceso por contraseña y login de root desactivados (`/etc/ssh/sshd_config.d/00-seguridad.conf`).
