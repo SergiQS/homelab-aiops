@@ -46,6 +46,11 @@ grafana:
     existingSecret: grafana-admin
     userKey: admin-user
     passwordKey: admin-password
+  additionalDataSources:
+    - name: Loki
+      type: loki
+      url: http://loki.monitoring.svc.cluster.local:3100
+      access: proxy
   persistence:
     enabled: true
     storageClassName: local-path
@@ -61,3 +66,4 @@ grafana:
     ingressClassName: traefik
     hosts:
       - grafana.100.74.113.109.nip.io
+  
